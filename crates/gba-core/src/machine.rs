@@ -428,3 +428,76 @@ mod tests {
         assert!(m.bus.clock - before >= crate::mem::CYCLES_PER_SCANLINE * 100);
     }
 }
+
+/// Snapshot support (see `crate::state`).
+impl Machine {
+    /// The whole machine as bytes: CPU, every RAM, the I/O space, the timer
+    /// and DMA latches, the video phase, the audio hardware and the backup
+    /// medium's command state. Not the image - a state is paired with a ROM
+    /// by whoever stores it, and only the image's length is recorded here as
+    /// a first, cheap mismatch check.
+    pub fn save_state(&self) -> Result<Vec<u8>, String> {
+        let mut w = crate::state::Writer::new();
+        for b in crate::state::MAGIC {
+            w.u8(b);
+        }
+        w.u32(crate::state::VERSION);
+        w.u32(self.bus.rom.len() as u32);
+        self.cpu.save_state(&mut w);
+        self.bus.save_state(&mut w)?;
+        Ok(w.into_bytes())
+    }
+
+    /// Restore a snapshot taken from the same image by the same build.
+    ///
+    /// A machine half-way through a failed restore would be worse than no
+    /// restore at all, so the current state is snapshotted first and put
+    /// back if anything in the new one does not read: a rejected state
+    /// leaves the game exactly as it was, still playable.
+    pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let mut r = crate::state::Reader::new(bytes);
+        let mut magic = [0u8; 4];
+        for b in magic.iter_mut() {
+            *b = r.u8()?;
+        }
+        if magic != crate::state::MAGIC {
+            return Err("not a save state".into());
+        }
+        let version = r.u32()?;
+        if version != crate::state::VERSION {
+            return Err(format!(
+                "state is version {version}; this build writes and reads version {}",
+                crate::state::VERSION
+            ));
+        }
+        let rom_len = r.u32()? as usize;
+        if rom_len != self.bus.rom.len() {
+            return Err(format!(
+                "state was taken from a {rom_len}-byte image; this one is {} bytes",
+                self.bus.rom.len()
+            ));
+        }
+        let rollback = self.save_state()?;
+        if let Err(e) = self.restore(&mut r) {
+            // The rollback came out of this same machine a moment ago, so
+            // the only way it fails to read is a bug here; say so plainly
+            // rather than pretending the game survived.
+            let mut back = crate::state::Reader::new(&rollback);
+            back.u8().and(back.u8()).and(back.u8()).and(back.u8())?;
+            back.u32()?;
+            back.u32()?;
+            return match self.restore(&mut back) {
+                Ok(()) => Err(e),
+                Err(worse) => Err(format!("{e}; and the machine could not be put back: {worse}")),
+            };
+        }
+        Ok(())
+    }
+
+    /// The body of a restore: the header is already consumed.
+    fn restore(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
+        self.cpu.load_state(r)?;
+        self.bus.load_state(r)?;
+        Ok(())
+    }
+}

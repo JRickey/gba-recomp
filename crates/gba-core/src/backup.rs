@@ -348,3 +348,134 @@ mod tests {
         assert_eq!(byte, 0xA5);
     }
 }
+
+// ---- Snapshot support (see `crate::state`) ----
+//
+// The medium's *contents* are also in the .sav file beside the game, but its
+// command state is not: a state taken mid-write - the flash in Erase, half an
+// EEPROM request shifted in - has to come back exactly, or the write the game
+// is in the middle of lands somewhere else.
+
+impl BackupKind {
+    pub fn save_state(self, w: &mut crate::state::Writer) {
+        w.u8(match self {
+            BackupKind::None => 0,
+            BackupKind::Sram => 1,
+            BackupKind::Flash64 => 2,
+            BackupKind::Flash128 => 3,
+            BackupKind::Eeprom => 4,
+        });
+    }
+
+    pub fn load_state(r: &mut crate::state::Reader) -> Result<BackupKind, String> {
+        Ok(match r.u8()? {
+            0 => BackupKind::None,
+            1 => BackupKind::Sram,
+            2 => BackupKind::Flash64,
+            3 => BackupKind::Flash128,
+            4 => BackupKind::Eeprom,
+            other => return Err(format!("state names backup medium {other}, which does not exist")),
+        })
+    }
+}
+
+impl FlashState {
+    fn code(self) -> u8 {
+        match self {
+            FlashState::Ready => 0,
+            FlashState::Cmd1 => 1,
+            FlashState::Cmd2 => 2,
+            FlashState::Erase => 3,
+            FlashState::EraseCmd1 => 4,
+            FlashState::EraseCmd2 => 5,
+            FlashState::Write => 6,
+            FlashState::Bank => 7,
+        }
+    }
+
+    fn from_code(code: u8) -> Result<FlashState, String> {
+        Ok(match code {
+            0 => FlashState::Ready,
+            1 => FlashState::Cmd1,
+            2 => FlashState::Cmd2,
+            3 => FlashState::Erase,
+            4 => FlashState::EraseCmd1,
+            5 => FlashState::EraseCmd2,
+            6 => FlashState::Write,
+            7 => FlashState::Bank,
+            other => return Err(format!("state names flash phase {other}, which does not exist")),
+        })
+    }
+}
+
+impl Flash {
+    pub fn save_state(&self, w: &mut crate::state::Writer) {
+        w.bytes(&self.data);
+        w.u8(self.state.code());
+        w.bool(self.id_mode);
+        w.usize(self.bank);
+        w.bool(self.two_banks);
+    }
+
+    pub fn load_state(r: &mut crate::state::Reader) -> Result<Flash, String> {
+        let data = r.into_vec()?;
+        let state = FlashState::from_code(r.u8()?)?;
+        let id_mode = r.bool()?;
+        let bank = r.usize()?;
+        let two_banks = r.bool()?;
+        // `read` indexes data[bank * 0x10000 + off], so a bank the snapshot's
+        // own array cannot hold would be an out-of-bounds read.
+        if (bank + 1) * 0x1_0000 > data.len() {
+            return Err(format!(
+                "state selects flash bank {bank} of a {}-byte array",
+                data.len()
+            ));
+        }
+        Ok(Flash { data, state, id_mode, bank, two_banks })
+    }
+}
+
+impl Eeprom {
+    pub fn save_state(&self, w: &mut crate::state::Writer) {
+        w.bytes(&self.data);
+        w.usize(self.in_bits.len());
+        for &b in &self.in_bits {
+            w.bool(b);
+        }
+        match self.mode {
+            EepromMode::Idle => {
+                w.u8(0);
+                w.usize(0);
+                w.u32(0);
+            }
+            EepromMode::Reading { addr, bit } => {
+                w.u8(1);
+                w.usize(addr);
+                w.u32(bit);
+            }
+        }
+        w.bool(self.wide);
+    }
+
+    pub fn load_state(r: &mut crate::state::Reader) -> Result<Eeprom, String> {
+        let data = r.into_vec()?;
+        let bits = r.usize()?;
+        if bits > 81 {
+            return Err(format!("state holds {bits} EEPROM request bits; 81 is the most there can be"));
+        }
+        let mut in_bits = Vec::with_capacity(bits);
+        for _ in 0..bits {
+            in_bits.push(r.bool()?);
+        }
+        let tag = r.u8()?;
+        let addr = r.usize()?;
+        let bit = r.u32()?;
+        let mode = match tag {
+            0 => EepromMode::Idle,
+            1 => EepromMode::Reading { addr, bit },
+            other => return Err(format!("state names EEPROM mode {other}, which does not exist")),
+        };
+        let wide = r.bool()?;
+        Ok(Eeprom { data, in_bits, mode, wide })
+    }
+}

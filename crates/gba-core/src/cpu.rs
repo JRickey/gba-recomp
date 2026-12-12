@@ -257,3 +257,68 @@ impl Default for Cpu {
         Cpu::new()
     }
 }
+
+/// Snapshot support (see `crate::state`). The banked registers are private
+/// and the active view aliases one bank, so this has to live next to them:
+/// a snapshot taken through the public API could only see the running mode.
+impl Cpu {
+    pub fn save_state(&self, w: &mut crate::state::Writer) {
+        for r in self.regs {
+            w.u32(r);
+        }
+        w.u32(self.cpsr);
+        match self.branch {
+            Some(a) => {
+                w.bool(true);
+                w.u32(a);
+            }
+            None => {
+                w.bool(false);
+                w.u32(0);
+            }
+        }
+        for v in self.bank_r13 {
+            w.u32(v);
+        }
+        for v in self.bank_r14 {
+            w.u32(v);
+        }
+        for v in self.spsr {
+            w.u32(v);
+        }
+        for v in self.usr_r8_12 {
+            w.u32(v);
+        }
+        for v in self.fiq_r8_12 {
+            w.u32(v);
+        }
+    }
+
+    pub fn load_state(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
+        for i in 0..16 {
+            self.regs[i] = r.u32()?;
+        }
+        // Written straight in, not through `set_cpsr`: the banks are restored
+        // from the snapshot too, so no re-banking is wanted here.
+        self.cpsr = r.u32()?;
+        let has_branch = r.bool()?;
+        let branch = r.u32()?;
+        self.branch = has_branch.then_some(branch);
+        for i in 0..6 {
+            self.bank_r13[i] = r.u32()?;
+        }
+        for i in 0..6 {
+            self.bank_r14[i] = r.u32()?;
+        }
+        for i in 0..6 {
+            self.spsr[i] = r.u32()?;
+        }
+        for i in 0..5 {
+            self.usr_r8_12[i] = r.u32()?;
+        }
+        for i in 0..5 {
+            self.fiq_r8_12[i] = r.u32()?;
+        }
+        Ok(())
+    }
+}
