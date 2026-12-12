@@ -1827,3 +1827,287 @@ mod tests {
         assert_eq!(mem.read8(0x0100_0000), 0x0D);
     }
 }
+
+// ---- Snapshot support (see `crate::state`) ----
+
+impl Timer {
+    fn save_state(&self, w: &mut crate::state::Writer) {
+        w.u16(self.reload);
+        w.u8(self.control);
+        w.u16(self.count);
+        w.u64(self.last_sync);
+    }
+
+    fn load_state(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
+        self.reload = r.u16()?;
+        self.control = r.u8()?;
+        self.count = r.u16()?;
+        self.last_sync = r.u64()?;
+        Ok(())
+    }
+}
+
+impl Dma {
+    fn save_state(&self, w: &mut crate::state::Writer) {
+        w.u32(self.src);
+        w.u32(self.dst);
+        w.u16(self.count);
+        w.u16(self.control);
+        w.u32(self.cur_src);
+        w.u32(self.cur_dst);
+    }
+
+    fn load_state(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
+        self.src = r.u32()?;
+        self.dst = r.u32()?;
+        self.count = r.u16()?;
+        self.control = r.u16()?;
+        self.cur_src = r.u32()?;
+        self.cur_dst = r.u32()?;
+        Ok(())
+    }
+}
+
+impl VPhase {
+    fn code(self) -> u8 {
+        match self {
+            VPhase::Hblank => 0,
+            VPhase::LineEnd => 1,
+        }
+    }
+
+    fn from_code(code: u8) -> Result<VPhase, String> {
+        Ok(match code {
+            0 => VPhase::Hblank,
+            1 => VPhase::LineEnd,
+            other => return Err(format!("state names video phase {other}, which does not exist")),
+        })
+    }
+}
+
+impl MemMap {
+    /// Everything the machine will not rebuild for itself.
+    ///
+    /// Left out on purpose: the BIOS and the ROM (they come from the files,
+    /// and a state is paired with an image by its caller), `audio_buf` and
+    /// the tap buffers (the frontend drains them every frame, so there is
+    /// never anything in them worth a frame boundary), and the decode cache
+    /// in `Machine` (keyed by the bytes it decoded, so it stays valid).
+    ///
+    /// The shadow mixers are not covered: each carries a driver's whole
+    /// mixing state, which is a far larger job than the hardware's and is
+    /// only ever armed by the desktop frontend's enhanced audio path. Saving
+    /// a machine that has one armed is refused rather than silently losing
+    /// it.
+    pub fn save_state(&self, w: &mut crate::state::Writer) -> Result<(), String> {
+        if self.mp2k.is_some() || self.gax.is_some() || self.rdrv.is_some() {
+            return Err("this machine has a shadow mixer armed, which snapshots do not cover".into());
+        }
+        w.bytes(&self.ewram);
+        w.bytes(&self.iwram);
+        w.bytes(&self.io);
+        w.bytes(&self.palette);
+        w.bytes(&self.vram);
+        w.bytes(&self.oam);
+        w.bytes(&self.sram);
+        w.u64(self.clock);
+        w.u16(self.reg_ie);
+        w.u16(self.reg_if);
+        w.bool(self.ime);
+        w.bool(self.halted);
+        w.bool(self.intr_wait_armed);
+        w.u16(self.keys);
+        w.bool(self.keypad_prev);
+        for b in self.wave_shadow {
+            w.u8(b);
+        }
+        for t in &self.timers {
+            t.save_state(w);
+        }
+        for d in &self.dma {
+            d.save_state(w);
+        }
+        w.u64(self.vline_start);
+        w.u8(self.vphase.code());
+        w.bool(self.frame_ready);
+        w.u64(self.frames);
+        w.u16s(&self.framebuffer);
+        for v in self.aff_ref {
+            w.i32(v);
+        }
+        for v in self.aff_dirty {
+            w.bool(v);
+        }
+        w.u64(self.unhandled_swis);
+        w.u32(self.bios_open);
+        w.bool(self.real_bios);
+        w.bool(self.pc_in_bios);
+        self.backup.save_state(w);
+        match &self.flash {
+            Some(f) => {
+                w.bool(true);
+                f.save_state(w);
+            }
+            None => w.bool(false),
+        }
+        match &self.eeprom {
+            Some(e) => {
+                w.bool(true);
+                e.save_state(w);
+            }
+            None => w.bool(false),
+        }
+        match &self.rtc {
+            Some(c) => {
+                w.bool(true);
+                c.save_state(w);
+            }
+            None => w.bool(false),
+        }
+        for q in &self.fifo {
+            w.usize(q.len());
+            for &s in q.iter() {
+                w.i8(s);
+            }
+        }
+        for s in self.fifo_sample {
+            w.i8(s);
+        }
+        for c in self.fifo_underruns {
+            w.u64(c);
+        }
+        for c in self.fifo_refills {
+            w.u64(c);
+        }
+        for c in self.fifo_pushes {
+            w.u64(c);
+        }
+        w.u64(self.audio_cursor);
+        self.apu.save_state(w);
+        w.u64(self.next_event);
+        Ok(())
+    }
+
+    /// Restore. Every RAM has to be the size this build gave it, so a state
+    /// from another build or another machine is refused before a byte of it
+    /// is installed; see `Machine::load_state` for why that is enough to
+    /// leave a failed load harmless.
+    pub fn load_state(&mut self, r: &mut crate::state::Reader) -> Result<(), String> {
+        let ewram = r.bytes_exact("EWRAM", self.ewram.len())?.to_vec();
+        let iwram = r.bytes_exact("IWRAM", self.iwram.len())?.to_vec();
+        let io = r.bytes_exact("I/O space", self.io.len())?.to_vec();
+        let palette = r.bytes_exact("palette RAM", self.palette.len())?.to_vec();
+        let vram = r.bytes_exact("VRAM", self.vram.len())?.to_vec();
+        let oam = r.bytes_exact("OAM", self.oam.len())?.to_vec();
+        let sram = r.into_vec()?;
+        self.ewram = ewram;
+        self.iwram = iwram;
+        self.io = io;
+        self.palette = palette;
+        self.vram = vram;
+        self.oam = oam;
+        self.sram = sram;
+        self.clock = r.u64()?;
+        self.reg_ie = r.u16()?;
+        self.reg_if = r.u16()?;
+        self.ime = r.bool()?;
+        self.halted = r.bool()?;
+        self.intr_wait_armed = r.bool()?;
+        self.keys = r.u16()?;
+        self.keypad_prev = r.bool()?;
+        for i in 0..16 {
+            self.wave_shadow[i] = r.u8()?;
+        }
+        for i in 0..4 {
+            self.timers[i].load_state(r)?;
+        }
+        for i in 0..4 {
+            self.dma[i].load_state(r)?;
+        }
+        self.vline_start = r.u64()?;
+        self.vphase = VPhase::from_code(r.u8()?)?;
+        self.frame_ready = r.bool()?;
+        self.frames = r.u64()?;
+        r.u16s(&mut self.framebuffer)?;
+        if self.framebuffer.len() != 240 * 160 {
+            return Err(format!(
+                "state's framebuffer is {} pixels, not 240x160",
+                self.framebuffer.len()
+            ));
+        }
+        for i in 0..4 {
+            self.aff_ref[i] = r.i32()?;
+        }
+        for i in 0..2 {
+            self.aff_dirty[i] = r.bool()?;
+        }
+        self.unhandled_swis = r.u64()?;
+        self.bios_open = r.u32()?;
+        let real_bios = r.bool()?;
+        if real_bios != self.real_bios {
+            // Which BIOS runs is a property of the session, not the game:
+            // restoring HLE state into a real-BIOS machine (or the other way
+            // round) would put the CPU in a mode the rest of the machine is
+            // not built for.
+            return Err(format!(
+                "state was taken with real_bios={real_bios}, this session is real_bios={}",
+                self.real_bios
+            ));
+        }
+        self.pc_in_bios = r.bool()?;
+        self.backup = crate::backup::BackupKind::load_state(r)?;
+        self.flash = if r.bool()? {
+            Some(crate::backup::Flash::load_state(r)?)
+        } else {
+            None
+        };
+        self.eeprom = if r.bool()? {
+            Some(crate::backup::Eeprom::load_state(r)?)
+        } else {
+            None
+        };
+        if r.bool()? {
+            // Kept, not replaced: the chip's environment-derived settings
+            // belong to this process (see `Rtc::load_state`).
+            let mut rtc = self.rtc.take().unwrap_or_else(crate::rtc::Rtc::new);
+            rtc.load_state(r)?;
+            self.rtc = Some(rtc);
+        } else {
+            self.rtc = None;
+        }
+        for i in 0..2 {
+            let n = r.usize()?;
+            if n > 32 {
+                return Err(format!("state holds {n} bytes in a sound FIFO; 32 is the most there can be"));
+            }
+            self.fifo[i].clear();
+            for _ in 0..n {
+                let s = r.i8()?;
+                self.fifo[i].push_back(s);
+            }
+        }
+        for i in 0..2 {
+            self.fifo_sample[i] = r.i8()?;
+        }
+        for i in 0..2 {
+            self.fifo_underruns[i] = r.u64()?;
+        }
+        for i in 0..2 {
+            self.fifo_refills[i] = r.u64()?;
+        }
+        for i in 0..2 {
+            self.fifo_pushes[i] = r.u64()?;
+        }
+        self.audio_cursor = r.u64()?;
+        self.apu.load_state(r)?;
+        self.next_event = r.u64()?;
+        // Whatever was mid-flight in the frontend's buffers belongs to the
+        // frame that is now gone.
+        self.audio_buf.clear();
+        self.fifo_tap[0].clear();
+        self.fifo_tap[1].clear();
+        self.psg_tap.clear();
+        self.hle_tap.clear();
+        Ok(())
+    }
+}

@@ -26,6 +26,7 @@ pub mod ppu;
 pub mod rdrv;
 pub mod rtc;
 pub mod shadow;
+pub mod state;
 
 pub use bus::Bus;
 pub use cpu::{Cpu, Mode};
